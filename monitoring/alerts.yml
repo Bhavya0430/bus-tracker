@@ -1,0 +1,13 @@
+groups:
+  - name: bus-tracker
+    rules:
+      - alert: BusOffline
+        expr: buses_offline > 0
+        for: 1m
+        annotations:
+          summary: "{{ $value }} bus(es) are running but have stopped sending location updates"
+      - alert: AppDown
+        expr: up{job="bus-tracker"} == 0
+        for: 1m
+        annotations:
+          summary: "Bus tracker API is not responding"

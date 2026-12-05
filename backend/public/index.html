@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Campus buses</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root {
+    --ink: #16202b;
+    --muted: #5b6875;
+    --canvas: #e9edf1;
+    --panel: #ffffff;
+    --line: #d5dce3;
+    --yellow: #f5b700;
+    --running: #1f7a45;
+    --delayed: #b45309;
+    --reached: #1d4ed8;
+    --idle: #5b6875;
+    --offline: #b42318;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: "Atkinson Hyperlegible", system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--canvas);
+    display: grid;
+    grid-template-columns: 22rem 1fr;
+  }
+  aside {
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  header { padding: 1.25rem 1.25rem 1rem; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 1.35rem; margin: 0 0 .35rem; line-height: 1.2; }
+  h1::before {
+    content: ""; display: inline-block; width: .8rem; height: .8rem;
+    background: var(--yellow); border-radius: 2px; margin-right: .5rem;
+  }
+  #conn { font-size: .9rem; color: var(--muted); }
+  #conn[data-live="true"] { color: var(--running); }
+  ul { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; }
+  li button {
+    width: 100%; text-align: left; font: inherit; color: inherit;
+    background: none; border: 0; border-bottom: 1px solid var(--line);
+    padding: .9rem 1.25rem; cursor: pointer;
+    display: grid; grid-template-columns: 1fr auto; gap: .15rem .75rem;
+  }
+  li button:hover { background: #f4f6f8; }
+  li button:focus-visible { outline: 3px solid var(--ink); outline-offset: -3px; }
+  li button[aria-current="true"] { background: #fff6d6; box-shadow: inset 4px 0 0 var(--yellow); }
+  .name { font-weight: 700; }
+  .route, .meta { color: var(--muted); font-size: .9rem; }
+  .meta { grid-column: 1 / -1; }
+  .chip {
+    font-size: .85rem; font-weight: 700; padding: .1rem .55rem; border-radius: 999px;
+    border: 2px solid currentColor; align-self: start; white-space: nowrap;
+  }
+  [data-status="Running"] { color: var(--running); }
+  [data-status="Delayed"] { color: var(--delayed); }
+  [data-status="Reached"] { color: var(--reached); }
+  [data-status="Not started"] { color: var(--idle); }
+  [data-status="Offline"] { color: var(--offline); }
+  .empty { padding: 1.25rem; color: var(--muted); }
+  #map { height: 100%; min-height: 0; }
+  .pin {
+    display: grid; place-items: center; width: 2.6rem; height: 2.6rem;
+    background: #fff; border: 4px solid currentColor; border-radius: 50%;
+    font: 700 .78rem "Atkinson Hyperlegible", system-ui, sans-serif; color: var(--ink);
+  }
+  .pin[data-status] { border-color: currentColor; }
+  .pin span { color: var(--ink); }
+  @media (max-width: 720px) {
+    body { grid-template-columns: 1fr; grid-template-rows: 55vh 1fr; }
+    #map { grid-row: 1; }
+    aside { grid-row: 2; border-right: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <header>
+    <h1>Campus buses</h1>
+    <div id="conn" data-live="false" role="status">Connecting…</div>
+  </header>
+  <ul id="list"></ul>
+</aside>
+<div id="map" aria-label="Live map of campus buses"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const OFFLINE_AFTER_MS = 60000;
+const buses = new Map();
+const markers = new Map();
+let selectedId = null;
+let fitted = false;
+
+const map = L.map('map').setView([20.5937, 78.9629], 5);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+const list = document.getElementById('list');
+const conn = document.getElementById('conn');
+
+function effectiveStatus(b) {
+  const live = b.status === 'Running' || b.status === 'Delayed';
+  const stale = !b.updatedAt || Date.now() - Date.parse(b.updatedAt) > OFFLINE_AFTER_MS;
+  return live && stale ? 'Offline' : b.status;
+}
+
+function ago(iso) {
+  if (!iso) return 'No updates yet';
+  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  if (s < 5) return 'Updated just now';
+  if (s < 60) return `Updated ${s}s ago`;
+  const m = Math.round(s / 60);
+  return `Updated ${m} min ago`;
+}
+
+function el(tag, props = {}, ...kids) {
+  const node = Object.assign(document.createElement(tag), props);
+  kids.forEach((k) => node.append(k));
+  return node;
+}
+
+function pinIcon(b) {
+  const status = effectiveStatus(b);
+  const pin = el('div', { className: 'pin' }, el('span', { textContent: b.id.replace(/^BUS-?/i, '') || b.id }));
+  pin.dataset.status = status;
+  return L.divIcon({ html: pin, className: '', iconSize: [42, 42], iconAnchor: [21, 21] });
+}
+
+function renderList() {
+  list.replaceChildren();
+  if (!buses.size) {
+    list.append(el('li', { className: 'empty', textContent: 'No buses registered yet. Start the simulator or add a bus through the API.' }));
+    return;
+  }
+  [...buses.values()].sort((a, b) => a.id.localeCompare(b.id)).forEach((b) => {
+    const status = effectiveStatus(b);
+    const chip = el('span', { className: 'chip', textContent: status === 'Offline' ? 'No signal' : status });
+    chip.dataset.status = status;
+    const speed = b.speed && status !== 'Reached' ? ` · ${Math.round(b.speed)} km/h` : '';
+    const btn = el('button', { type: 'button' },
+      el('span', { className: 'name', textContent: b.id }),
+      chip,
+      el('span', { className: 'route', textContent: b.route }),
+      el('span', { className: 'meta', textContent: ago(b.updatedAt) + speed })
+    );
+    if (b.id === selectedId) btn.setAttribute('aria-current', 'true');
+    btn.addEventListener('click', () => select(b.id));
+    list.append(el('li', {}, btn));
+  });
+}
+
+function select(id) {
+  selectedId = id;
+  const m = markers.get(id);
+  if (m) map.flyTo(m.getLatLng(), Math.max(map.getZoom(), 15));
+  renderList();
+}
+
+function upsert(b) {
+  buses.set(b.id, b);
+  if (b.lat != null && b.lng != null) {
+    let m = markers.get(b.id);
+    if (!m) {
+      m = L.marker([b.lat, b.lng], { icon: pinIcon(b), title: b.id }).addTo(map);
+      m.on('click', () => select(b.id));
+      markers.set(b.id, m);
+    } else {
+      m.setLatLng([b.lat, b.lng]);
+      m.setIcon(pinIcon(b));
+    }
+  }
+}
+
+function fitAll() {
+  const pts = [...markers.values()].map((m) => m.getLatLng());
+  if (pts.length && !fitted) {
+    map.fitBounds(L.latLngBounds(pts).pad(0.3));
+    fitted = true;
+  }
+}
+
+async function load() {
+  const res = await fetch('/api/buses');
+  (await res.json()).forEach(upsert);
+  fitAll();
+  renderList();
+}
+
+const socket = io();
+socket.on('connect', () => { conn.textContent = 'Live'; conn.dataset.live = 'true'; load(); });
+socket.on('disconnect', () => { conn.textContent = 'Reconnecting…'; conn.dataset.live = 'false'; });
+socket.on('bus:update', (b) => { upsert(b); fitAll(); renderList(); });
+
+// Refresh "updated x ago" text and offline state without waiting for new data.
+setInterval(() => {
+  buses.forEach((b, id) => { const m = markers.get(id); if (m) m.setIcon(pinIcon(b)); });
+  renderList();
+}, 5000);
+</script>
+</body>
+</html>
